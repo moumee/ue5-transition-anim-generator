@@ -20,6 +20,8 @@ struct MOTIONTRANSITIONRUNTIME_API FMotionTransitionEdge
     GENERATED_BODY()
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Motion Transition") FName From;
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Motion Transition") FName To;
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Motion Transition") int32 ExitFrame = INDEX_NONE;
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Motion Transition") int32 EntryFrame = 0;
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Motion Transition") TObjectPtr<UAnimSequence> Animation;
 };
 

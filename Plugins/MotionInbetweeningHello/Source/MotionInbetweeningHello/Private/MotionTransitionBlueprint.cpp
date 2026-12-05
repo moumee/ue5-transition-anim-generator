@@ -45,7 +45,7 @@ UAnimBlueprint* BuildTransitionBlueprint(const FTransitionEditorModel& Set,FStri
     Evaluator->Node.SetShouldLoop(false);Evaluator->Node.SetTeleportToExplicitTime(true);
     for(auto& Pin:Evaluator->ShowPinForProperties)if(Pin.PropertyName==TEXT("Sequence")||Pin.PropertyName==TEXT("ExplicitTime"))Pin.bShowPin=true;
     Evaluator->ReconstructNode();Evaluator->NodePosX=-300;Evaluator->NodePosY=0;
-    Evaluator->NodeComment=TEXT("Motion Transition: request a motion by name. Runtime scheduler waits for loop end and preserves overshoot. In-place pose playback; no notifies/root motion.");
+    Evaluator->NodeComment=TEXT("Motion Transition: request a motion by name. Runtime scheduler waits for the exit frame and preserves overshoot. In-place pose playback; no notifies/root motion.");
     Evaluator->bCommentBubbleVisible=true;
     auto Bind=[&](const TCHAR* Property,const TCHAR* PinName,int32 Y)
     {
@@ -65,7 +65,7 @@ UAnimBlueprint* BuildTransitionBlueprint(const FTransitionEditorModel& Set,FStri
         auto* Defaults=Class?Cast<UMotionTransitionAnimInstance>(Class->GetDefaultObject()):nullptr;if(!Defaults)return;
         Defaults->Modify();Defaults->Motions.Reset();Defaults->Transitions.Reset();
         for(const auto& M:Set.Motions){FMotionTransitionState State;State.Name=FName(*M.Name);State.Animation=LoadObject<UAnimSequence>(nullptr,*M.Prepared);Defaults->Motions.Add(State);}
-        for(const auto& E:Set.Connections){FMotionTransitionEdge Edge;Edge.From=FName(*Set.Motion(E.From)->Name);Edge.To=FName(*Set.Motion(E.To)->Name);Edge.Animation=LoadObject<UAnimSequence>(nullptr,*E.Playback);Defaults->Transitions.Add(Edge);}
+        for(const auto& E:Set.Connections){FMotionTransitionEdge Edge;Edge.From=FName(*Set.Motion(E.From)->Name);Edge.To=FName(*Set.Motion(E.To)->Name);Edge.ExitFrame=E.ExitFrame;Edge.EntryFrame=E.EntryFrame;Edge.Animation=LoadObject<UAnimSequence>(nullptr,*E.Playback);Defaults->Transitions.Add(Edge);}
         Defaults->DefaultMotion=FName(*Set.Motion(Set.DefaultMotion)->Name);Defaults->RequestedMotion=Defaults->DefaultMotion;
     };
     Configure(BP->GeneratedClass);Configure(BP->SkeletonGeneratedClass);FBlueprintEditorUtils::MarkBlueprintAsModified(BP);

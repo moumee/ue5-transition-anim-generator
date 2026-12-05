@@ -12,6 +12,7 @@ struct FInferenceOptions
 	FString ModelConfigFile;
 	FString StatisticsFile;
 	int32 TransitionFrames = 20;
+	int32 ExitFrame = INDEX_NONE, EntryFrame = 0;
 	int32 TimeoutSeconds = 300;
 	bool bOpenAsset = true;
 };

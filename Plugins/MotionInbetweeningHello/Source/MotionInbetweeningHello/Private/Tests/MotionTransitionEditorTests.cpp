@@ -39,7 +39,7 @@ void CheckEndpoints(FAutomationTestBase& Test,const FTransitionEditorModel& Set)
             for(int32 Side=0;Side<2;++Side)
             {
                 const auto P=T->GetDataModel()->GetBoneTrackTransform(Name,FFrameNumber(Side?E.Frames+1:0));
-                const auto Expected=(Side?B:A)->GetDataModel()->GetBoneTrackTransform(Name,FFrameNumber(Side?0:A->GetDataModel()->GetNumberOfKeys()-1));
+                const auto Expected=(Side?B:A)->GetDataModel()->GetBoneTrackTransform(Name,FFrameNumber(Side ? E.EntryFrame : (E.ExitFrame == INDEX_NONE ? A->GetDataModel()->GetNumberOfKeys()-1 : E.ExitFrame)));
                 MaxPosition=FMath::Max(MaxPosition,FVector::Distance(P.GetTranslation(),Expected.GetTranslation()));
                 MaxAngle=FMath::Max(MaxAngle,FMath::RadiansToDegrees(P.GetRotation().AngularDistance(Expected.GetRotation())));
             }
@@ -110,6 +110,78 @@ void CheckRuntime(FAutomationTestBase& Test,UAnimBlueprint* BP)
         Test.AddInfo(FString::Printf(TEXT("Runtime evaluated at dt=%.6f, max pose difference %.6f cm / %.6f deg"),Dt,MaxPosition,MaxAngle));
     }
 }
+class FRecommend : public IAutomationLatentCommand
+{
+    FAutomationTestBase& Test;
+    TSharedPtr<FTransitionEditorModel> Set = MakeShared<FTransitionEditorModel>();
+    bool bRequested = false;
+    double Started = FPlatformTime::Seconds();
+public:
+    explicit FRecommend(FAutomationTestBase& InTest) : Test(InTest)
+    {
+        Set->Name = TEXT("Walk to Jump · 후보 비교");
+        TArray<UAnimSequence*> Assets;
+        for (const TCHAR* Name : {TEXT("MM_Walk_Fwd"), TEXT("MM_Jump")})
+            Assets.Add(LoadObject<UAnimSequence>(nullptr, *(FString(TEXT("/Game/ControlRig/Characters/Mannequins/Animations/Manny/")) + Name + TEXT(".") + Name)));
+        Set->AddMotions(Assets);
+    }
+    virtual bool Update() override
+    {
+        if (FPlatformTime::Seconds() - Started > 600) { Set->Cancel(); Test.AddError(TEXT("Recommendation timed out")); return true; }
+        if (Set->IsBusy()) return false;
+        if (!bRequested)
+        {
+            if (!Test.TestEqual(TEXT("Both fixture clips loaded"), Set->Motions.Num(), 2)) return true;
+            for (const auto& M : Set->Motions)
+                if (M.Status != TEXT("Ready")) { Test.AddError(M.Error); return true; }
+            Set->Connect(Set->Motions[0].Id, Set->Motions[1].Id);
+            if (!Set->Recommend(Set->Connections[0].Id)) { Test.AddError(Set->Message); return true; }
+            bRequested = true;
+            return false;
+        }
+        const auto& Edge = Set->Connections[0];
+        Test.AddInfo(Set->Message);
+        if (!Test.TestEqual(TEXT("Three recommendations"), Edge.Candidates.Num(), 3)) return true;
+        Test.TestTrue(TEXT("Search leaves selection untouched"), Edge.Playback.IsEmpty());
+        int32 Pick = 0;
+        for (int32 I = 0; I < Edge.Candidates.Num(); ++I)
+        {
+            const auto& C = Edge.Candidates[I];
+            if (I > 0) Test.TestTrue(TEXT("Ranked by cost"), Edge.Candidates[I-1].Cost() <= C.Cost());
+            if (C.EntryFrame > 0 && C.ExitFrame < Set->Motions[0].Samples-1) Pick = I;
+            Test.TestNotNull(TEXT("Playable preview"), LoadObject<UAnimSequence>(nullptr, *C.Preview));
+            Test.AddInfo(FString::Printf(TEXT("Rank %d exit %d entry %d feet %.3f pelvis %.3f"), I+1, C.ExitFrame, C.EntryFrame, C.FootChange, C.PelvisChange));
+        }
+        if (!Test.TestTrue(TEXT("Apply selected result"), Set->ApplyCandidate(Edge.Id, Pick))) return true;
+        CheckEndpoints(Test, *Set);
+        auto* BP = LoadObject<UAnimBlueprint>(nullptr, *Set->Blueprint);
+        if (!Test.TestNotNull(TEXT("Candidate built ABP"), BP)) return true;
+        auto* Defaults = CastChecked<UMotionTransitionAnimInstance>(BP->GeneratedClass->GetDefaultObject());
+        const auto& SavedEdge = Defaults->Transitions[0];
+        Test.TestEqual(TEXT("ABP uses chosen clip"), SavedEdge.Animation->GetPathName(), Edge.Candidates[Pick].Playback);
+        Test.TestEqual(TEXT("ABP exit anchor"), SavedEdge.ExitFrame, Edge.ExitFrame);
+        Test.TestEqual(TEXT("ABP entry anchor"), SavedEdge.EntryFrame, Edge.EntryFrame);
+        auto* Instance = NewObject<UMotionTransitionAnimInstance>(NewObject<USkeletalMeshComponent>());
+        Instance->Motions = Defaults->Motions; Instance->Transitions = Defaults->Transitions; Instance->DefaultMotion = Defaults->DefaultMotion;
+        // Exercise wrapping past an exit and resuming at a nonzero entry even when the best trial uses frame zero.
+        Instance->Transitions[0].ExitFrame = 9; Instance->Transitions[0].EntryFrame = 2;
+        Instance->ResetPlayback();
+        const double Length = Instance->PlaybackSequence->GetPlayLength();
+        Instance->NativeUpdateAnimation(.32f);
+        Instance->RequestMotion(SavedEdge.To);
+        Instance->NativeUpdateAnimation(Length - .32 + .29);
+        Test.TestFalse(TEXT("Waits for the next occurrence after missing exit"), Instance->bInTransition);
+        Instance->NativeUpdateAnimation(.02f);
+        Test.TestTrue(TEXT("Starts at next exit"), Instance->bInTransition);
+        Instance->NativeUpdateAnimation(SavedEdge.Animation->GetPlayLength());
+        Test.TestTrue(TEXT("Destination receives entry offset plus overshoot"), FMath::IsNearlyEqual(Instance->PlaybackTime, 2.f/30.f+.01f, .001f));
+        auto Reload = MakeShared<FTransitionEditorModel>();
+        if (!Test.TestTrue(TEXT("Reload set"), Reload->Load(Set->SetPath()))) return true;
+        Test.TestEqual(TEXT("Stored top three"), Reload->Connections[0].Candidates.Num(), 3);
+        Test.TestTrue(TEXT("Applied candidate reusable"), Reload->IsCurrent(Reload->Connections[0]));
+        return true;
+    }
+};
 class FRun : public IAutomationLatentCommand
 {
     FAutomationTestBase* Test;TSharedPtr<FTransitionEditorModel> Set;int32 Phase=0;double Started=FPlatformTime::Seconds();
@@ -162,6 +234,8 @@ public:
     }
 };
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRecommendationFlow,"MotionInbetweeningUX.Recommendations",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FRecommendationFlow::RunTest(const FString&){ADD_LATENT_AUTOMATION_COMMAND(TransitionEditorTests::FRecommend(*this));return true;}
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FIntegratedCreate,"MotionInbetweeningUX.Integrated.Create",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FIntegratedCreate::RunTest(const FString&){ADD_LATENT_AUTOMATION_COMMAND(TransitionEditorTests::FRun(this));return true;}
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FIntegratedReload,"MotionInbetweeningUX.Integrated.Reload",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)

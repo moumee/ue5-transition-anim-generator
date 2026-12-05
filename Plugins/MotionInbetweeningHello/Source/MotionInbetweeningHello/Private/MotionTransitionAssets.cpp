@@ -77,6 +77,83 @@ void InPlace(FAnimationSamples& Data, const FReferenceSkeleton& Ref)
             Set(Data.Bones[B], F, Ref.GetParentIndex(B) >= 0 ? World[B].GetRelativeTransform(World[Ref.GetParentIndex(B)]) : World[B]);
     }
 }
+FTransform ComponentPose(const FAnimationSamples& Samples, const FReferenceSkeleton& Ref, int32 Bone, int32 Frame)
+{
+    FTransform Result = Pose(Samples.Bones[Bone], Frame);
+    for (int32 Parent = Ref.GetParentIndex(Bone); Parent != INDEX_NONE; Parent = Ref.GetParentIndex(Parent))
+        Result *= Pose(Samples.Bones[Parent], Frame);
+    return Result;
+}
+
+// Use the same corrected, in-place poses that the preview and runtime will play.
+void MeasureCandidate(const FAnimationSamples& Clip, const FReferenceSkeleton& Ref,
+    int32 End, FTransitionCandidate& Candidate)
+{
+    const int32 Feet[] = {Ref.FindBoneIndex(TEXT("foot_l")), Ref.FindBoneIndex(TEXT("foot_r"))};
+    const int32 Pelvis = Ref.FindBoneIndex(TEXT("pelvis"));
+    // Compare each toe against its standing reference height in the same mesh space.
+    // Horizontal travel is a contact proxy for in-place clips, not world-space foot slip.
+    for (const FName ToeName : {FName(TEXT("ball_l")), FName(TEXT("ball_r"))})
+    {
+        const int32 Toe = Ref.FindBoneIndex(ToeName);
+        if (Toe == INDEX_NONE) continue;
+        FTransform Standing = Ref.GetRefBonePose()[Toe];
+        for (int32 Parent = Ref.GetParentIndex(Toe); Parent != INDEX_NONE; Parent = Ref.GetParentIndex(Parent))
+            Standing *= Ref.GetRefBonePose()[Parent];
+        const double MaxHeight = Standing.GetTranslation().Z + 3.0;
+        FVector Previous = ComponentPose(Clip, Ref, Toe, 9).GetTranslation();
+        for (int32 F = 10; F <= End; ++F)
+        {
+            const FVector Current = ComponentPose(Clip, Ref, Toe, F).GetTranslation();
+            if (Previous.Z <= MaxHeight && Current.Z <= MaxHeight)
+            {
+                Candidate.ContactTravel += FVector::Dist2D(Previous, Current);
+                ++Candidate.ContactSteps;
+            }
+            Previous = Current;
+        }
+    }
+    for (int32 Side = 0; Side < 2; ++Side)
+    {
+        const int32 Hip = Ref.FindBoneIndex(Side ? TEXT("thigh_r") : TEXT("thigh_l"));
+        const int32 Knee = Ref.FindBoneIndex(Side ? TEXT("calf_r") : TEXT("calf_l"));
+        if (Hip == INDEX_NONE || Knee == INDEX_NONE || Feet[Side] == INDEX_NONE) continue;
+        double LastAngle = 0, LastDelta = 0;
+        for (int32 F = 8; F <= End + 1; ++F)
+        {
+            const FVector Center = ComponentPose(Clip, Ref, Knee, F).GetTranslation();
+            const FVector Upper = ComponentPose(Clip, Ref, Hip, F).GetTranslation() - Center;
+            const FVector Lower = ComponentPose(Clip, Ref, Feet[Side], F).GetTranslation() - Center;
+            const double Angle = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(
+                FVector::DotProduct(Upper.GetSafeNormal(), Lower.GetSafeNormal()), -1.0, 1.0)));
+            const double Delta = Angle - LastAngle;
+            const double Change = FMath::Abs(Delta - LastDelta);
+            if (F >= 10 && Change > Candidate.KneeChange)
+            {
+                Candidate.KneeChange = Change;
+                Candidate.KneeFrame = F - 1;
+            }
+            LastAngle = Angle;
+            LastDelta = Delta;
+        }
+    }
+    if (Candidate.ContactSteps) Candidate.ContactTravel /= Candidate.ContactSteps;
+    for (int32 Boundary : {9, End})
+    {
+        for (int32 Foot : Feet)
+        {
+            const FVector Before = ComponentPose(Clip, Ref, Foot, Boundary - 1).GetTranslation();
+            const FVector At = ComponentPose(Clip, Ref, Foot, Boundary).GetTranslation();
+            const FVector After = ComponentPose(Clip, Ref, Foot, Boundary + 1).GetTranslation();
+            Candidate.FootChange += ((After - At) - (At - Before)).Size() / 4.0;
+        }
+        const FQuat Before = ComponentPose(Clip, Ref, Pelvis, Boundary - 1).GetRotation();
+        const FQuat At = ComponentPose(Clip, Ref, Pelvis, Boundary).GetRotation();
+        const FQuat After = ComponentPose(Clip, Ref, Pelvis, Boundary + 1).GetRotation();
+        Candidate.PelvisChange += FMath::RadiansToDegrees(
+            (After * At.Inverse()).AngularDistance(At * Before.Inverse())) / 2.0;
+    }
+}
 void Append(FAnimationSamples& Out, const FAnimationSamples& From)
 {
     for (int32 B = 0; B < Out.Bones.Num(); ++B)
@@ -110,7 +187,8 @@ UAnimSequence* PrepareTransitionMotion(UAnimSequence& Original, const FString& F
     return CreateAndSaveAnimation(*Mesh, Data, Error, Folder / TEXT("AN_Loop"));
 }
 bool BuildTransitionConnection(UAnimSequence& Source, UAnimSequence& Destination, UAnimSequence& Full,
-    int32 Frames, const FString& Folder, FString& Playback, FString& Preview, FString& Error)
+    int32 Frames, const FString& Folder, FString& Playback, FString& Preview, FString& Error,
+    int32 ExitFrame, int32 EntryFrame, FTransitionCandidate* Metrics)
 {
     auto* Mesh = LoadObject<USkeletalMesh>(nullptr, OutputMannyMeshPath);
     if (!Mesh || Frames < 5 || Frames > 60 || !Full.GetDataModel() || Full.GetDataModel()->GetNumberOfKeys() != Frames + 11
@@ -118,8 +196,14 @@ bool BuildTransitionConnection(UAnimSequence& Source, UAnimSequence& Destination
         || Destination.GetSkeleton() != Mesh->GetSkeleton() || Full.GetSkeleton() != Mesh->GetSkeleton())
     { Error = TEXT("Generated clip does not match this connection's Manny skeleton, N or 30 fps contract."); return false; }
     const auto& Ref = Mesh->GetRefSkeleton();
-    auto A = TransitionAssets::Read(Source, Ref, Source.GetPlayLength() - 9.0 / 30.0, 10);
-    auto B = TransitionAssets::Read(Destination, Ref, 0, FMath::Min(16, Destination.GetDataModel()->GetNumberOfKeys()));
+    if (!Source.GetDataModel() || !Destination.GetDataModel()) { Error = TEXT("Missing prepared clip."); return false; }
+    const int32 SourceKeys = Source.GetDataModel()->GetNumberOfKeys();
+    const int32 TargetKeys = Destination.GetDataModel()->GetNumberOfKeys();
+    if (ExitFrame == INDEX_NONE) ExitFrame = SourceKeys - 1;
+    if (ExitFrame < 9 || ExitFrame >= SourceKeys || EntryFrame < 0 || EntryFrame >= TargetKeys - 1)
+    { Error = TEXT("Candidate anchors exceed the prepared clip bounds."); return false; }
+    auto A = TransitionAssets::Read(Source, Ref, (ExitFrame - 9) / 30.0, 10);
+    auto B = TransitionAssets::Read(Destination, Ref, EntryFrame / 30.0, FMath::Min(16, TargetKeys - EntryFrame));
     auto Bridge = TransitionAssets::Read(Full, Ref, 9.0 / 30.0, Frames + 2);
     TransitionAssets::InPlace(Bridge, Ref);
     for (int32 Bone = 0; Bone < Bridge.Bones.Num(); ++Bone)
@@ -144,6 +228,7 @@ bool BuildTransitionConnection(UAnimSequence& Source, UAnimSequence& Destination
     if (!Clip) return false;
     Playback = Clip->GetPathName();
     TransitionAssets::Append(A, Bridge); TransitionAssets::Append(A, B);
+    if (Metrics) TransitionAssets::MeasureCandidate(A, Ref, Frames + 10, *Metrics);
     auto* Combined = CreateAndSaveAnimation(*Mesh, A, Error, Folder / TEXT("AN_Preview"));
     if (!Combined) return false;
     Preview = Combined->GetPathName(); return true;

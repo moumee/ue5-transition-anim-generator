@@ -55,6 +55,12 @@ def prepare_request(job):
     end, _ = read_input(directory / 'end_input.json', calibration, job.get('statistics_file'))
     if start['normalization_applied'] != end['normalization_applied']:
         raise ValueError('Export both inputs with the same normalization setting and model statistics.')
+    exit_frame = job.get('exit_frame', len(start['vectors_tx135']) - 1)
+    entry_frame = job.get('entry_frame', 0)
+    if type(exit_frame) is not int or not 9 <= exit_frame < len(start['vectors_tx135']):
+        raise ValueError('Exit frame requires ten samples of source context.')
+    if type(entry_frame) is not int or not 0 <= entry_frame < len(end['vectors_tx135']) - 1:
+        raise ValueError('Entry frame requires a following target sample.')
     request = {
         'schema': 'motion_inbetweening.inference_request.v1',
         'request_id': job['request_id'],
@@ -64,8 +70,8 @@ def prepare_request(job):
         'model_config_file': str(config_path),
         'sample_rate_hz': 30,
         'context_frames': 10,
-        'start_context_start_index': len(start['vectors_tx135']) - 10,
-        'end_target_index': 0,
+        'start_context_start_index': exit_frame - 9,
+        'end_target_index': entry_frame,
         'transition_frames': transition,
         'expected_output_samples': 10 + transition + 1,
         'source_sha256': {name: file_hash(directory / (name + '_input.json')) for name in ('start', 'end')},

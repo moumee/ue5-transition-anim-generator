@@ -213,6 +213,8 @@ bool StartMannyInference(const FString& StartInput, const FString& EndInput, con
 		return FailStart(TEXT("Cannot preserve the selected model inputs in the job folder."));
 	TSharedRef<FJsonObject> Job = MakeShared<FJsonObject>();
 	Job->SetStringField(TEXT("request_id"), LastInference.RequestId);
+    if (Options.ExitFrame != INDEX_NONE) Job->SetNumberField(TEXT("exit_frame"), Options.ExitFrame);
+    Job->SetNumberField(TEXT("entry_frame"), Options.EntryFrame);
 	Job->SetStringField(TEXT("output_directory"), OutDirectory);
 	Job->SetStringField(TEXT("mapping_directory"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Tools/MannyLafanMapping")));
 	Job->SetStringField(TEXT("inference_python"), FPaths::ConvertRelativePathToFull(Options.InferencePythonExecutable));

@@ -11,7 +11,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 PROJECT = Path(os.environ.get('MIB_TEST_PROJECT_ROOT', str(PLUGIN.parents[1])))
 sys.path.insert(0, str(PLUGIN / 'Scripts'))
 from prepare_manny_input import save_json
-from run_manny_inference import run
+from run_manny_inference import prepare_request, run
 
 
 class InferenceBridgeTests(unittest.TestCase):
@@ -47,6 +47,13 @@ class InferenceBridgeTests(unittest.TestCase):
         self.assertEqual(request['end_target_index'], 0)
         self.assertEqual(request['transition_frames'], 20)
         self.assertEqual(original, (self.directory / 'start_input.json').read_bytes())
+
+    def test_candidate_frames_use_requested_context_and_target(self):
+        request, _, _ = prepare_request(dict(self.job, exit_frame=12, entry_frame=4))
+        self.assertEqual((request['start_context_start_index'], request['end_target_index']), (3, 4))
+        for values in [dict(exit_frame=8), dict(exit_frame=31), dict(entry_frame=30), dict(entry_frame=True)]:
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                prepare_request(dict(self.job, **values))
 
     def test_nonzero_exit_preserves_backend_error(self):
         save_json(self.config, {'test_mode': 'failure'})

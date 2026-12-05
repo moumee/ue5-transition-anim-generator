@@ -14,6 +14,7 @@ public:
     void Construct(const FArguments&);
     void SetBlueprint(UAnimBlueprint* BP);
     void SetClip(UAnimSequence* Clip);
+    bool PlayFullTransition(UAnimSequence* From, UAnimSequence* Bridge, UAnimSequence* To, int32 Exit, int32 Entry);
     void Clear();
     void Request(FName Name);
     FString Status() const;
@@ -21,6 +22,14 @@ public:
 protected:
     virtual TSharedRef<FEditorViewportClient> MakeEditorViewportClient() override;
 private:
+    struct FSegment
+    {
+        TStrongObjectPtr<UAnimSequence> Clip;
+        float Start, End;
+    };
+    TArray<FSegment> Segments;
+    int32 SegmentIndex = 0;
+    float SegmentTime = 0;
     TUniquePtr<FPreviewScene> Scene;
     USkeletalMeshComponent* Component=nullptr;
 };

@@ -38,15 +38,26 @@ void UMotionTransitionAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
             PlaybackStatus = RequestedMotion.IsNone() || RequestedMotion == ActiveMotion ? TEXT("Looping") : TEXT("No direct connection; keeping current motion");
             return;
         }
-        PlaybackStatus = bInTransition ? TEXT("Playing transition; latest request waits") : TEXT("Waiting for loop end");
-        const double UntilBoundary = FMath::Max(0.0, Length - PlaybackTime);
-        if (Remaining + 1e-7 < UntilBoundary) { PlaybackTime += Remaining; return; }
+        PlaybackStatus = bInTransition ? TEXT("Playing transition; latest request waits") : TEXT("Waiting for exit frame");
+        const double Boundary = Edge && Edge->ExitFrame >= 0
+            ? FMath::Min(Length, Edge->ExitFrame / 30.0) : Length;
+        double UntilBoundary = Boundary - PlaybackTime;
+        if (UntilBoundary < -1e-6) UntilBoundary += Length;
+        UntilBoundary = FMath::Max(0.0, UntilBoundary);
+        if (Remaining + 1e-7 < UntilBoundary)
+        {
+            PlaybackTime = FMath::Fmod(PlaybackTime + Remaining, Length);
+            return;
+        }
         Remaining = FMath::Max(0.0, Remaining - UntilBoundary);
         PlaybackTime = 0;
         if (bInTransition)
         {
             const auto* Target = FindMotion(DestinationMotion);
             if (!Target) { ResetPlayback(); return; }
+            const auto* FinishedEdge = FindTransition(ActiveMotion, DestinationMotion);
+            if (FinishedEdge)
+                PlaybackTime = FMath::Clamp(FinishedEdge->EntryFrame / 30.0, 0.0, double(Target->Animation->GetPlayLength()));
             ActiveMotion = Target->Name; PlaybackSequence = Target->Animation;
             DestinationMotion = NAME_None; bInTransition = false;
         }

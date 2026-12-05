@@ -67,6 +67,29 @@ bool FTransitionEditorModel::Save()
         auto O = MakeShared<FJsonObject>();
         FIELD("id",E.Id); FIELD("from",E.From); FIELD("to",E.To); FIELD("full_result",E.FullResult); FIELD("playback",E.Playback);
         FIELD("preview",E.Preview); FIELD("generation_key",E.GenerationKey); FIELD("status",E.Status); FIELD("error",E.Error); FIELD("job",E.Job);
+        O->SetStringField(TEXT("candidates_key"), E.CandidatesKey);
+        TArray<TSharedPtr<FJsonValue>> Candidates;
+        for (const auto& C : E.Candidates)
+        {
+            auto Item = MakeShared<FJsonObject>();
+            Item->SetNumberField(TEXT("exit"), C.ExitFrame);
+            Item->SetNumberField(TEXT("entry"), C.EntryFrame);
+            Item->SetNumberField(TEXT("foot_change"), C.FootChange);
+            Item->SetNumberField(TEXT("pelvis_change"), C.PelvisChange);
+            Item->SetNumberField(TEXT("rank_cost_v2"), C.RankCost);
+            Item->SetNumberField(TEXT("knee_change"), C.KneeChange);
+            Item->SetNumberField(TEXT("knee_frame"), C.KneeFrame);
+            Item->SetNumberField(TEXT("contact_steps"), C.ContactSteps);
+            Item->SetNumberField(TEXT("contact_travel"), C.ContactTravel);
+            Item->SetStringField(TEXT("full_result"), C.FullResult);
+            Item->SetStringField(TEXT("playback"), C.Playback);
+            Item->SetStringField(TEXT("preview"), C.Preview);
+            Item->SetStringField(TEXT("job"), C.Job);
+            Candidates.Add(MakeShared<FJsonValueObject>(Item));
+        }
+        O->SetArrayField(TEXT("candidates"), Candidates);
+        O->SetNumberField(TEXT("exit_frame"), E.ExitFrame);
+        O->SetNumberField(TEXT("entry_frame"), E.EntryFrame);
         O->SetNumberField(TEXT("frames"),E.Frames); Edges.Add(MakeShared<FJsonValueObject>(O));
     }
 #undef FIELD
@@ -111,6 +134,37 @@ bool FTransitionEditorModel::Load(const FString& Path)
         FTransitionConnection E;
         READ("id",E.Id); READ("from",E.From); READ("to",E.To); READ("full_result",E.FullResult); READ("playback",E.Playback);
         READ("preview",E.Preview); READ("generation_key",E.GenerationKey); READ("status",E.Status); READ("error",E.Error); READ("job",E.Job);
+        if (O->HasField(TEXT("exit_frame")) && !O->TryGetNumberField(TEXT("exit_frame"), E.ExitFrame)) return false;
+        if (O->HasField(TEXT("entry_frame")) && !O->TryGetNumberField(TEXT("entry_frame"), E.EntryFrame)) return false;
+        if ((E.ExitFrame != INDEX_NONE && (E.ExitFrame < 9 || E.ExitFrame >= 300)) || E.EntryFrame < 0 || E.EntryFrame >= 299)
+        { Message = TEXT("Invalid transition anchor in set."); return false; }
+        READ("candidates_key", E.CandidatesKey);
+        const TArray<TSharedPtr<FJsonValue>>* Candidates = nullptr;
+        if (O->TryGetArrayField(TEXT("candidates"), Candidates))
+        {
+            for (const auto& ValueItem : *Candidates)
+            {
+                const TSharedPtr<FJsonObject>* Item = nullptr;
+                FTransitionCandidate C;
+                if (!ValueItem->TryGetObject(Item) || !(*Item)->TryGetNumberField(TEXT("exit"), C.ExitFrame)
+                    || !(*Item)->TryGetNumberField(TEXT("entry"), C.EntryFrame)
+                    || !(*Item)->TryGetNumberField(TEXT("foot_change"), C.FootChange)
+                    || !(*Item)->TryGetNumberField(TEXT("pelvis_change"), C.PelvisChange)
+                    || C.ExitFrame < 9 || C.ExitFrame >= 300 || C.EntryFrame < 0 || C.EntryFrame >= 299
+                    || !(*Item)->TryGetNumberField(TEXT("rank_cost_v2"), C.RankCost)
+                    || !(*Item)->TryGetNumberField(TEXT("knee_change"), C.KneeChange)
+                    || !(*Item)->TryGetNumberField(TEXT("knee_frame"), C.KneeFrame)
+                    || !FMath::IsFinite(C.Cost()) || C.FootChange < 0 || C.PelvisChange < 0) continue;
+                (*Item)->TryGetNumberField(TEXT("contact_steps"), C.ContactSteps);
+                (*Item)->TryGetNumberField(TEXT("contact_travel"), C.ContactTravel);
+                C.FullResult = TransitionModel::Str(*Item,TEXT("full_result"));
+                C.Playback = TransitionModel::Str(*Item,TEXT("playback"));
+                C.Preview = TransitionModel::Str(*Item,TEXT("preview"));
+                C.Job = TransitionModel::Str(*Item,TEXT("job"));
+                E.Candidates.Add(C);
+                if (E.Candidates.Num() == 3) break;
+            }
+        }
         double Frames=0; O->TryGetNumberField(TEXT("frames"),Frames);
         if (!FGuid::ParseExact(E.Id,EGuidFormats::Digits,ParsedId) || EdgeIds.Contains(E.Id) || !Ids.Contains(E.From) || !Ids.Contains(E.To)
             || E.From==E.To || Pairs.Contains(E.From+E.To) || Frames<5 || Frames>60 || FMath::FloorToDouble(Frames)!=Frames)
@@ -122,7 +176,14 @@ bool FTransitionEditorModel::Load(const FString& Path)
     Motions=MoveTemp(NewMotions); Connections=MoveTemp(NewEdges); Blueprint=TransitionModel::Str(Root,TEXT("blueprint")); BlueprintKey=TransitionModel::Str(Root,TEXT("blueprint_key"));
     if (!Motion(DefaultMotion)) DefaultMotion=Motions.Num()?Motions[0].Id:FString();
     for (auto& M:Motions) M.Status=IsPrepared(M)?TEXT("Ready"):TEXT("Needs preparation");
-    for (auto& E:Connections) E.Status=IsCurrent(E)?TEXT("Ready"):TEXT("Needs generation");
+    for (auto& E:Connections)
+    {
+        E.Status = IsCurrent(E) ? TEXT("Ready") : TEXT("Needs generation");
+        if (E.Candidates.IsEmpty()) continue;
+        if (Motion(E.From)->Status != TEXT("Ready") || Motion(E.To)->Status != TEXT("Ready") || CandidateKey(E) != E.CandidatesKey)
+            E.Candidates.Reset();
+        else E.Candidates.RemoveAll([](const auto& C){ return !TransitionModel::AssetExists(C.Playback) || !TransitionModel::AssetExists(C.Preview); });
+    }
     if(Motions.ContainsByPredicate([](const auto& M){return M.Status!=TEXT("Ready");})||Connections.ContainsByPredicate([](const auto& E){return E.Status!=TEXT("Ready");}))BlueprintKey.Reset();
     SelectedMotion.Reset(); SelectedConnection.Reset(); Message=TEXT("Set loaded. Original assets are preserved."); Touch(); return true;
 }
@@ -166,7 +227,7 @@ void FTransitionEditorModel::RemoveSelected()
 }
 void FTransitionEditorModel::SetFrames(const FString& EdgeId,int32 Frames)
 {
-    if (bBusy) return; if (auto* E=Connection(EdgeId)) { if(E->Frames==Frames)return; E->Frames=Frames; E->Status=TEXT("Needs generation"); E->Error.Reset(); BlueprintKey.Reset(); Touch(); }
+    if (bBusy) return; if (auto* E=Connection(EdgeId)) { if(E->Frames==Frames)return; E->Frames=Frames; E->Candidates.Reset(); E->Status=TEXT("Needs generation"); E->Error.Reset(); BlueprintKey.Reset(); Touch(); }
 }
 bool FTransitionEditorModel::RenameMotion(const FString& MotionId,const FString& NewName)
 {
@@ -201,10 +262,16 @@ FString FTransitionEditorModel::SettingsKey() const
     for (const TCHAR* F:{TEXT("run_manny_inference.py"),TEXT("prepare_manny_output.py")}) Key+=TransitionFileHash(Plugin->GetBaseDir()/TEXT("Scripts")/F);
     return TransitionModel::Digest(Key);
 }
-FString FTransitionEditorModel::EdgeKey(const FTransitionConnection& E) const
+FString FTransitionEditorModel::CandidateKey(const FTransitionConnection& E) const
 {
     const auto* A=Motion(E.From); const auto* B=Motion(E.To); if (!A||!B) return FString();
     return TransitionModel::Digest(A->PreparationKey+A->InputHash+B->PreparationKey+B->InputHash+FString::FromInt(E.Frames)+SettingsKey());
+}
+FString FTransitionEditorModel::EdgeKey(const FTransitionConnection& E) const
+{
+    const FString Base = CandidateKey(E);
+    if (E.ExitFrame == INDEX_NONE && E.EntryFrame == 0) return Base;
+    return TransitionModel::Digest(Base + FString::Printf(TEXT("|%d|%d"), E.ExitFrame, E.EntryFrame));
 }
 bool FTransitionEditorModel::IsPrepared(const FTransitionMotion& M) const
 {
@@ -241,7 +308,7 @@ int32 FTransitionEditorModel::MaximumFrames(FString& Reason) const
 void FTransitionEditorModel::SettingsChanged()
 {
     if (bBusy) return; for (auto& M:Motions) M.Status=IsPrepared(M)?TEXT("Ready"):TEXT("Needs preparation");
-    for (auto& E:Connections) E.Status=IsCurrent(E)?TEXT("Ready"):TEXT("Needs generation"); BlueprintKey.Reset(); Touch();
+    for (auto& E:Connections) { E.Candidates.Reset(); E.Status=IsCurrent(E)?TEXT("Ready"):TEXT("Needs generation"); } BlueprintKey.Reset(); Touch();
 }
 bool FTransitionEditorModel::Prepare() { return Start(false); }
 bool FTransitionEditorModel::Generate() { return Start(true); }
@@ -273,6 +340,7 @@ bool FTransitionEditorModel::Start(bool GenerateEdges)
 bool FTransitionEditorModel::Tick(float)
 {
     if (!bBusy) return false;
+    if (!RecommendationEdge.IsEmpty()) return TickRecommendations();
     if (Work==EWork::Mapping)
     {
         if (IsMannyInputMappingRunning()) return true;
@@ -298,7 +366,7 @@ bool FTransitionEditorModel::Tick(float)
             auto* Destination=B?LoadObject<UAnimSequence>(nullptr,*B->Prepared):nullptr;
             FString Playback,Preview;
             if (Full&&Source&&Destination&&R.OutputDirectory==ActiveDirectory&&ActiveKey==EdgeKey(*E)&&IsPrepared(*A)&&IsPrepared(*B)
-                &&BuildTransitionConnection(*Source,*Destination,*Full,E->Frames,OutputFolder()/(TEXT("Edge_")+E->Id),Playback,Preview,Error))
+                &&BuildTransitionConnection(*Source,*Destination,*Full,E->Frames,OutputFolder()/(TEXT("Edge_")+E->Id),Playback,Preview,Error,E->ExitFrame,E->EntryFrame))
             {E->FullResult=R.AssetPath; E->Playback=Playback; E->Preview=Preview; E->GenerationKey=ActiveKey; E->Status=TEXT("Ready"); E->Error.Reset();}
             else {E->Status=TEXT("Failed"); E->Error=!R.Error.IsEmpty()?R.Error:(!Error.IsEmpty()?Error:TEXT("Input changed or result did not match this connection."));}
         }
@@ -321,6 +389,7 @@ bool FTransitionEditorModel::Tick(float)
         ActiveId=PendingEdges[0]; PendingEdges.RemoveAt(0); auto* E=Connection(ActiveId); if(!E)continue;
         auto* A=Motion(E->From); auto* B=Motion(E->To);
         if (!A||!B||A->Status!=TEXT("Ready")||B->Status!=TEXT("Ready")) {E->Status=TEXT("Failed"); E->Error=TEXT("Prepare both endpoint motions first."); Touch(); continue;}
+        InferenceOptions.ExitFrame=E->ExitFrame; InferenceOptions.EntryFrame=E->EntryFrame;
         InferenceOptions.TransitionFrames=E->Frames; ActiveKey=EdgeKey(*E);
         if (!StartMannyInference(A->Input,B->Input,InferenceOptions,ActiveDirectory,E->Error)) {E->Status=TEXT("Failed"); Touch(); continue;}
         E->Status=TEXT("Generating"); E->Job=ActiveDirectory; Work=EWork::Inference;
@@ -346,6 +415,7 @@ void FTransitionEditorModel::Cancel()
     if(!bBusy)return;
     if(Work==EWork::Mapping&&GetLastMappingResult().OutputDirectory==ActiveDirectory)CancelMannyInputMapping();
     if(Work==EWork::Inference&&GetLastInferenceResult().OutputDirectory==ActiveDirectory)CancelMannyInference();
+    RecommendationEdge.Reset(); Trials.Reset(); CompletedTrials.Reset();
     if(Ticker.IsValid())FTSTicker::GetCoreTicker().RemoveTicker(Ticker); Ticker.Reset();
     for(auto& M:Motions)if(M.Status==TEXT("Queued")||M.Status==TEXT("Converting"))M.Status=TEXT("Cancelled");
     for(auto& E:Connections)if(E.Status==TEXT("Generating"))E.Status=TEXT("Cancelled");
