@@ -12,6 +12,8 @@ UE5 Manny 애니메이션과 LAFAN1 기반 Motion In-betweening 모델의 프레
 - 변환 왕복 및 입력값 자동 검증
 - LAFAN1 모델 출력의 6D 회전을 Manny 컴포넌트 공간 회전으로 역변환
 - Manny 스켈레톤 정보가 있으면 22개 모델 관절을 89개 뼈 로컬 포즈로 확장
+- 매핑 왕복 오차와 전환 경계의 관절 회전·속도 변화를 함께 진단
+- 문제 가능성이 큰 관절의 JSON 보고서와 PNG 시각화 생성
 
 `Manny → LAFAN1 모델 입력`과 `LAFAN1 모델 출력 → Manny 포즈 JSON`이 구현되어 있습니다. 생성한 포즈 JSON을 실제 UE `AnimSequence`로 저장하는 단계는 플러그인 측에서 담당합니다.
 
@@ -32,6 +34,9 @@ UE5 Manny 애니메이션과 LAFAN1 기반 Motion In-betweening 모델의 프레
 - `test_mapping_v2.py`: 매핑 회귀 테스트
 - `test_context_preprocess.py`: 전처리 왕복 테스트
 - `test_inverse_mapping.py`: 역매핑·89개 뼈 확장 회귀 테스트
+- `analyze_transition_mapping.py`: 전환 전·생성 구간·전환 후 포즈의 관절별 불연속 진단
+- `visualize_transition_diagnostic.py`: 진단 JSON을 관절별 그래프와 순위 PNG로 시각화
+- `test_transition_mapping.py`: 전환 진단 및 시각화 회귀 테스트
 - `Unreal/`: UE Editor Python 환경에서 실행하는 Manny 추출 스크립트
 
 UE 추출 스크립트의 기본 에셋 경로는 이 저장소의 `Content/ControlRig` 구조에 맞춰져 있습니다. 프로젝트에서 에셋 위치를 옮긴 경우 스크립트 상단의 경로 상수를 변경해야 합니다.
@@ -40,7 +45,7 @@ UE 추출 스크립트의 기본 에셋 경로는 이 저장소의 `Content/Cont
 
 ```bash
 python -m pip install -r requirements.txt
-python -m unittest test_mapping_v2.py test_context_preprocess.py test_inverse_mapping.py
+python -m unittest test_mapping_v2.py test_context_preprocess.py test_inverse_mapping.py test_transition_mapping.py
 ```
 
 UE에서 Walk를 추출한 뒤 변환하는 예시는 다음과 같습니다.
@@ -68,6 +73,28 @@ python convert_lafan_output_to_manny.py model_output.json \
 모델 출력 JSON은 `predictions_tx135`, `vectors_tx135`, `output_tx135` 중 하나를 포함해야 합니다. 정규화된 출력이면 `normalization_applied: true`를 명시하고 학습에 사용한 통계 파일을 `--stats`로 전달해야 합니다. 방향 정렬을 되돌리려면 입력 생성 시 보존한 `heading_position_offset_xz`와 `heading_rotation_offset`도 같은 JSON에 포함합니다. 원래 월드 위치까지 복원하려면 `root_position_offset_lafan`을 포함합니다.
 
 출력의 `frames`에는 22개 관절의 `component_rotation_xyzw`와 pelvis 위치가 들어 있습니다. `--skeleton`을 사용하면 `full_local_pose_frames`에 모든 Manny 뼈의 로컬 이동·회전·스케일이 추가됩니다.
+
+## 전환 매핑 진단
+
+이 도구는 이전 동작의 마지막 구간, 역매핑된 생성 전환, 다음 동작의 시작 구간을 비교합니다. 매핑 왕복 오차가 기준을 넘는지 확인하고, 각 관절의 경계 회전 변화와 프레임 간 회전 속도 변화를 계산해 우선 확인할 관절을 정리합니다.
+
+```bash
+python analyze_transition_mapping.py before.json transition_manny_pose.json after.json \
+  -o transition_mapping_diagnostic.json
+
+python visualize_transition_diagnostic.py transition_mapping_diagnostic.json \
+  -o transition_mapping_diagnostic.png
+```
+
+`before.json`과 `after.json`에는 최소 2프레임 이상의 Manny 포즈가 필요합니다. `transition_manny_pose.json`은 `convert_lafan_output_to_manny.py`가 만든 `frames`와 `validation` 정보를 사용합니다. 세 입력은 동일한 22개 Manny 관절 순서와 샘플레이트를 가져야 합니다.
+
+기본 판정 기준은 다음과 같습니다.
+
+- 매핑 왕복 오차: `0.1°`
+- 전환 경계 회전 변화: `15°`
+- 프레임 간 회전 속도 변화: `10°/frame`
+
+이 값은 문제 원인을 확정하는 품질 점수가 아니라, 매핑 문제와 생성 전환·연결 프레임 문제 중 무엇을 먼저 확인할지 정하는 진단 기준입니다. 최종 자연스러움은 Unreal 재생으로 확인해야 합니다.
 
 모델 체크포인트, LAFAN1 전체 데이터셋, 생성 결과 JSON 및 보고서 파일은 포함하지 않습니다.
 
