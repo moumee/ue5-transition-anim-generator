@@ -17,18 +17,22 @@ struct FTransitionMotion
 struct FTransitionCandidate
 {
     int32 ExitFrame = INDEX_NONE, EntryFrame = 0;
+    int32 Timing = 0; // -1 delays the step, +1 advances it within the bridge.
+    int32 StepErrors = 0;
+    double VelocityMismatch = 0;
+    bool bStopping = false;
     double FootChange = 0, PelvisChange = 0;
     double ContactTravel = 0, KneeChange = 0, RankCost = 0;
     int32 KneeFrame = 0;
     int32 ContactSteps = 0;
     FString FullResult, Playback, Preview, Job;
-    // Scale the two boundary errors by 1 cm/frame and 5 degrees/frame.
     double Cost() const { return RankCost; }
 };
 struct FTransitionConnection
 {
     FString Id, From, To, FullResult, Playback, Preview, GenerationKey, Status, Error, Job;
     int32 Frames = 15, ExitFrame = INDEX_NONE, EntryFrame = 0;
+    int32 Timing = 0;
     FString CandidatesKey;
     TArray<FTransitionCandidate> Candidates;
 };
@@ -80,10 +84,11 @@ private:
     enum class EWork { Idle, Mapping, Inference } Work = EWork::Idle;
     TArray<FString> PendingMotions, PendingEdges;
     FString ActiveId, ActiveDirectory, ActiveKey;
-    FString RecommendationEdge, RecommendationKey, LastCandidateError;
-    TArray<FTransitionCandidate> Trials, CompletedTrials;
-    int32 NextTrial = 0;
+    FString RecommendationEdge, RecommendationKey;
+    TArray<FIntPoint> AnchorPairs;
+    TArray<FTransitionCandidate> GeneratedPairs;
     bool TickRecommendations();
+    FString ConnectionInputKey(const FTransitionConnection& E) const;
     FString CandidateKey(const FTransitionConnection& E) const;
     FMappingOptions MappingOptions;
     FInferenceOptions InferenceOptions;
@@ -92,12 +97,13 @@ private:
     void Finish();
 };
 
+TArray<FIntPoint> FindStepAnchors(UAnimSequence& Source, UAnimSequence& Target, int32 Frames);
 FString TransitionFileHash(const FString& Path);
 FString TransitionSourceStamp(UAnimSequence* Asset);
 UAnimSequence* PrepareTransitionMotion(UAnimSequence& Original, const FString& Folder, int32& Samples, FString& Error);
 bool BuildTransitionConnection(UAnimSequence& Source, UAnimSequence& Destination, UAnimSequence& Full,
     int32 Frames, const FString& Folder, FString& Playback, FString& Preview, FString& Error,
-    int32 ExitFrame = INDEX_NONE, int32 EntryFrame = 0, FTransitionCandidate* Metrics = nullptr);
+    int32 ExitFrame = INDEX_NONE, int32 EntryFrame = 0, FTransitionCandidate* Metrics = nullptr, int32 Timing = 0);
 UAnimBlueprint* BuildTransitionBlueprint(const FTransitionEditorModel& Set, FString& Error);
 void OpenTransitionEditor();
 void ShutdownTransitionEditor();

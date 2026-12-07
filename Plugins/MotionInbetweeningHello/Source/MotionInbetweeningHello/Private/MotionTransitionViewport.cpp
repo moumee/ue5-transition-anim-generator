@@ -46,16 +46,18 @@ void STransitionViewport::Tick(const FGeometry& G,double T,float Dt)
     Component->RefreshBoneTransforms();
     Component->MarkRenderDynamicDataDirty();
 }
-bool STransitionViewport::PlayFullTransition(UAnimSequence* From, UAnimSequence* Bridge, UAnimSequence* To, int32 Exit, int32 Entry)
+bool STransitionViewport::PlayFullTransition(UAnimSequence* From, UAnimSequence* Bridge, UAnimSequence* To, int32 Exit, int32 Entry, bool bWithoutTransition)
 {
-    if (!From || !Bridge || !To) return false;
+    if (!From || !To || (!bWithoutTransition && !Bridge)) return false;
     const float ExitTime = Exit == INDEX_NONE ? From->GetPlayLength() : Exit / 30.f;
-    const float EntryTime = Entry / 30.f;
+    const float EntryTime = Entry == INDEX_NONE ? 0.f : Entry / 30.f;
     if (ExitTime < 0 || ExitTime > From->GetPlayLength() + KINDA_SMALL_NUMBER ||
-        EntryTime < 0 || EntryTime > To->GetPlayLength() || Bridge->GetPlayLength() <= 0) return false;
+        EntryTime < 0 || EntryTime > To->GetPlayLength() ||
+        (!bWithoutTransition && Bridge->GetPlayLength() <= 0)) return false;
     Segments.Reset();
     Segments.Add(FSegment{TStrongObjectPtr<UAnimSequence>(From), 0.f, ExitTime});
-    Segments.Add(FSegment{TStrongObjectPtr<UAnimSequence>(Bridge), 0.f, Bridge->GetPlayLength()});
+    if (!bWithoutTransition)
+        Segments.Add(FSegment{TStrongObjectPtr<UAnimSequence>(Bridge), 0.f, Bridge->GetPlayLength()});
     Segments.Add(FSegment{TStrongObjectPtr<UAnimSequence>(To), EntryTime, To->GetPlayLength()});
     SegmentIndex = 0;
     SegmentTime = 0;
@@ -86,7 +88,7 @@ FString STransitionViewport::Status() const
     if (Segments.Num())
     {
         const TCHAR* Labels[] = {TEXT("출발 동작"), TEXT("생성 전환"), TEXT("도착 동작")};
-        return FString::Printf(TEXT("전체 재생 · %s · %.2f초"), Labels[SegmentIndex], SegmentTime);
+        return FString::Printf(TEXT("%s · %s · %.2f초"), Segments.Num() == 2 ? TEXT("전환 없이 재생") : TEXT("전체 재생"), Labels[Segments.Num() == 2 && SegmentIndex == 1 ? 2 : SegmentIndex], SegmentTime);
     }
     if(!Component->IsVisible())return TEXT("동작이나 연결을 선택해 재생하거나, 생성 + ABP를 실행하세요.");
     if(auto* I=Cast<UMotionTransitionAnimInstance>(Component->GetAnimInstance()))return FString::Printf(TEXT("%s%s  |  %.2fs  |  %s"),*I->ActiveMotion.ToString(),I->bInTransition?*(TEXT(" -> ")+I->DestinationMotion.ToString()):TEXT(""),I->PlaybackTime,*I->PlaybackStatus);

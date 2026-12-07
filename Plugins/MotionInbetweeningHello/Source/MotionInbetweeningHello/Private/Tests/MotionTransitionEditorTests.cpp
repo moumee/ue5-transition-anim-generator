@@ -117,12 +117,12 @@ class FRecommend : public IAutomationLatentCommand
     bool bRequested = false;
     double Started = FPlatformTime::Seconds();
 public:
-    explicit FRecommend(FAutomationTestBase& InTest) : Test(InTest)
+    explicit FRecommend(FAutomationTestBase& InTest, const FString& Destination = TEXT("/Game/ControlRig/Characters/Mannequins/Animations/Manny/MM_Jump")) : Test(InTest)
     {
-        Set->Name = TEXT("Walk to Jump · 후보 비교");
+        Set->Name = TEXT("Walk transition test");
         TArray<UAnimSequence*> Assets;
-        for (const TCHAR* Name : {TEXT("MM_Walk_Fwd"), TEXT("MM_Jump")})
-            Assets.Add(LoadObject<UAnimSequence>(nullptr, *(FString(TEXT("/Game/ControlRig/Characters/Mannequins/Animations/Manny/")) + Name + TEXT(".") + Name)));
+        Assets.Add(LoadObject<UAnimSequence>(nullptr, TEXT("/Game/ControlRig/Characters/Mannequins/Animations/Manny/MM_Walk_Fwd.MM_Walk_Fwd")));
+        Assets.Add(LoadObject<UAnimSequence>(nullptr, *(Destination + TEXT(".") + FPaths::GetCleanFilename(Destination))));
         Set->AddMotions(Assets);
     }
     virtual bool Update() override
@@ -135,6 +135,7 @@ public:
             for (const auto& M : Set->Motions)
                 if (M.Status != TEXT("Ready")) { Test.AddError(M.Error); return true; }
             Set->Connect(Set->Motions[0].Id, Set->Motions[1].Id);
+            Set->SetFrames(Set->Connections[0].Id, 20);
             if (!Set->Recommend(Set->Connections[0].Id)) { Test.AddError(Set->Message); return true; }
             bRequested = true;
             return false;
@@ -144,14 +145,30 @@ public:
         if (!Test.TestEqual(TEXT("Three recommendations"), Edge.Candidates.Num(), 3)) return true;
         Test.TestTrue(TEXT("Search leaves selection untouched"), Edge.Playback.IsEmpty());
         int32 Pick = 0;
+        TSet<FIntPoint> Anchors;
+        TSet<FString> Jobs;
         for (int32 I = 0; I < Edge.Candidates.Num(); ++I)
         {
             const auto& C = Edge.Candidates[I];
-            if (I > 0) Test.TestTrue(TEXT("Ranked by cost"), Edge.Candidates[I-1].Cost() <= C.Cost());
-            if (C.EntryFrame > 0 && C.ExitFrame < Set->Motions[0].Samples-1) Pick = I;
+            Anchors.Add(FIntPoint(C.ExitFrame,C.EntryFrame));
+            Jobs.Add(C.Job);
+            Test.TestTrue(TEXT("Valid source context"), C.ExitFrame >= 9 && C.ExitFrame < Set->Motions[0].Samples);
+            Test.TestTrue(TEXT("Valid target context"), C.EntryFrame >= 0 && C.EntryFrame < Set->Motions[1].Samples-1);
+            if (Set->Motions[1].Name == TEXT("A_Idle")) Test.TestTrue(TEXT("Idle arrival settles"), C.bStopping);
+            if (Set->Motions[1].Name == TEXT("A_JogFwd_Loop")) Test.TestFalse(TEXT("Jog arrival alternates steps"), C.bStopping);
+            if (I > 0)
+            {
+                const auto& P = Edge.Candidates[I-1];
+                const int32 PV = FMath::RoundToInt(P.VelocityMismatch * 10), CV = FMath::RoundToInt(C.VelocityMismatch * 10);
+                Test.TestTrue(TEXT("Step errors precede velocity mismatch and secondary cost"), P.StepErrors < C.StepErrors ||
+                    (P.StepErrors == C.StepErrors && (PV < CV || (PV == CV && P.Cost() <= C.Cost()))));
+            }
+            if (I == 1) Pick = I;
             Test.TestNotNull(TEXT("Playable preview"), LoadObject<UAnimSequence>(nullptr, *C.Preview));
             Test.AddInfo(FString::Printf(TEXT("Rank %d exit %d entry %d feet %.3f pelvis %.3f"), I+1, C.ExitFrame, C.EntryFrame, C.FootChange, C.PelvisChange));
         }
+        Test.TestEqual(TEXT("Three independent model jobs"), Jobs.Num(), 3);
+        Test.TestEqual(TEXT("Three distinct anchor pairs"), Anchors.Num(), 3);
         if (!Test.TestTrue(TEXT("Apply selected result"), Set->ApplyCandidate(Edge.Id, Pick))) return true;
         CheckEndpoints(Test, *Set);
         auto* BP = LoadObject<UAnimBlueprint>(nullptr, *Set->Blueprint);
@@ -178,6 +195,7 @@ public:
         auto Reload = MakeShared<FTransitionEditorModel>();
         if (!Test.TestTrue(TEXT("Reload set"), Reload->Load(Set->SetPath()))) return true;
         Test.TestEqual(TEXT("Stored top three"), Reload->Connections[0].Candidates.Num(), 3);
+        Test.TestEqual(TEXT("Stored applied timing"), Reload->Connections[0].Timing, 0);
         Test.TestTrue(TEXT("Applied candidate reusable"), Reload->IsCurrent(Reload->Connections[0]));
         return true;
     }
@@ -236,6 +254,10 @@ public:
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRecommendationFlow,"MotionInbetweeningUX.Recommendations",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FRecommendationFlow::RunTest(const FString&){ADD_LATENT_AUTOMATION_COMMAND(TransitionEditorTests::FRecommend(*this));return true;}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFixedWalkIdle,"MotionInbetweeningUX.StepAnchors.WalkIdle",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FFixedWalkIdle::RunTest(const FString&){ADD_LATENT_AUTOMATION_COMMAND(TransitionEditorTests::FRecommend(*this,TEXT("/Game/Idle_Walk_Jog/A_Idle")));return true;}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFixedWalkRun,"MotionInbetweeningUX.StepAnchors.WalkRun",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FFixedWalkRun::RunTest(const FString&){ADD_LATENT_AUTOMATION_COMMAND(TransitionEditorTests::FRecommend(*this,TEXT("/Game/Idle_Walk_Jog/A_JogFwd_Loop")));return true;}
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FIntegratedCreate,"MotionInbetweeningUX.Integrated.Create",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FIntegratedCreate::RunTest(const FString&){ADD_LATENT_AUTOMATION_COMMAND(TransitionEditorTests::FRun(this));return true;}
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FIntegratedReload,"MotionInbetweeningUX.Integrated.Reload",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)

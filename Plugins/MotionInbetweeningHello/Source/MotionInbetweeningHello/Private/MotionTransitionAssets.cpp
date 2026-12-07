@@ -85,10 +85,81 @@ FTransform ComponentPose(const FAnimationSamples& Samples, const FReferenceSkele
     return Result;
 }
 
+// Evaluate the footfall sequence in the context that actually surrounds the bridge.
+// Heights and velocities are mesh-relative because prepared clips play in place.
+void MeasureSteps(const FAnimationSamples& Clip, const FReferenceSkeleton& Ref, int32 End, FTransitionCandidate& C)
+{
+    constexpr int32 Start = 9;
+    const int32 Window = FMath::Min3(4, (End - Start) / 2, Clip.NumSamples - End - 1);
+    check(Window > 0);
+    TArray<FVector> Toes[2];
+    TArray<bool> Planted[2];
+    C.bStopping = true;
+    for (int32 Side = 0; Side < 2; ++Side)
+    {
+        const int32 Bone = Ref.FindBoneIndex(Side ? TEXT("ball_r") : TEXT("ball_l"));
+        FTransform Standing = Ref.GetRefBonePose()[Bone];
+        for (int32 Parent = Ref.GetParentIndex(Bone); Parent != INDEX_NONE; Parent = Ref.GetParentIndex(Parent))
+            Standing *= Ref.GetRefBonePose()[Parent];
+        bool bDown = false;
+        double TargetTravel = 0;
+        for (int32 F = 0; F <= End + Window; ++F)
+        {
+            const FVector P = ComponentPose(Clip, Ref, Bone, F).GetTranslation();
+            // Hysteresis avoids counting a noisy crossing as a second touchdown.
+            bDown = P.Z - Standing.GetTranslation().Z <= (bDown ? 4.0 : 3.0);
+            Planted[Side].Add(bDown);
+            Toes[Side].Add(P);
+            if (F > End)
+            {
+                TargetTravel += FVector::Distance(P, Toes[Side][F-1]);
+                C.bStopping &= bDown;
+            }
+        }
+        C.bStopping &= Planted[Side][End] && TargetTravel / Window < 0.5;
+        const auto& P = Toes[Side];
+        for (const int32 Seam : {Start, End})
+        {
+            const FVector Before = (P[Seam] - P[Seam-Window]) / Window;
+            const FVector After = (P[Seam+Window] - P[Seam]) / Window;
+            C.VelocityMismatch += FVector::Distance(Before, After) / 4.0;
+        }
+    }
+    if (C.bStopping)
+    {
+        // Keep the supporting foot down until the swinging foot can take weight.
+        // Once both feet have landed, lifting either again delays settling into idle.
+        bool bSettled = Planted[0][Start] && Planted[1][Start];
+        for (int32 F = Start + 1; F <= End; ++F)
+        {
+            for (int32 Side = 0; Side < 2; ++Side)
+                if (Planted[Side][F-1] && !Planted[Side][F] && (bSettled || !Planted[1-Side][F]))
+                    ++C.StepErrors;
+            bSettled |= Planted[0][F] && Planted[1][F];
+        }
+    }
+    else
+    {
+        // Carry touchdown order across both seams; allow flight and double support.
+        int32 LastLanding = INDEX_NONE;
+        for (int32 F = 1; F <= End + Window; ++F)
+        {
+            const bool Left = Planted[0][F] && !Planted[0][F-1];
+            const bool Right = Planted[1][F] && !Planted[1][F-1];
+            if (Left && Right) { LastLanding = INDEX_NONE; continue; }
+            if (!Left && !Right) continue;
+            const int32 Landing = Right ? 1 : 0;
+            if (F > Start && Landing == LastLanding) ++C.StepErrors;
+            LastLanding = Landing;
+        }
+    }
+}
+
 // Use the same corrected, in-place poses that the preview and runtime will play.
 void MeasureCandidate(const FAnimationSamples& Clip, const FReferenceSkeleton& Ref,
     int32 End, FTransitionCandidate& Candidate)
 {
+    MeasureSteps(Clip, Ref, End, Candidate);
     const int32 Feet[] = {Ref.FindBoneIndex(TEXT("foot_l")), Ref.FindBoneIndex(TEXT("foot_r"))};
     const int32 Pelvis = Ref.FindBoneIndex(TEXT("pelvis"));
     // Compare each toe against its standing reference height in the same mesh space.
@@ -166,6 +237,69 @@ void Append(FAnimationSamples& Out, const FAnimationSamples& From)
     Out.NumSamples += From.NumSamples - 1;
 }
 }
+TArray<FIntPoint> FindStepAnchors(UAnimSequence& Source, UAnimSequence& Target, int32 Frames)
+{
+    auto* Mesh = LoadObject<USkeletalMesh>(nullptr, OutputMannyMeshPath);
+    if (!Mesh || !Source.GetDataModel() || !Target.GetDataModel()) return {};
+    const auto& Ref = Mesh->GetRefSkeleton();
+    const int32 SourceCount = Source.GetDataModel()->GetNumberOfKeys();
+    const int32 TargetCount = Target.GetDataModel()->GetNumberOfKeys();
+    if (SourceCount < 11 || TargetCount < 5) return {};
+    const auto A = TransitionAssets::Read(Source, Ref, 0, SourceCount);
+    const auto B = TransitionAssets::Read(Target, Ref, 0, FMath::Min(TargetCount, 20));
+    TArray<FVector> From[2], To[2];
+    double RestHeight[2];
+    bool Stationary = true;
+    for (int32 Side = 0; Side < 2; ++Side)
+    {
+        const int32 Bone = Ref.FindBoneIndex(Side ? TEXT("ball_r") : TEXT("ball_l"));
+        if (Bone == INDEX_NONE) return {};
+        FTransform Rest = Ref.GetRefBonePose()[Bone];
+        for (int32 Parent = Ref.GetParentIndex(Bone); Parent != INDEX_NONE; Parent = Ref.GetParentIndex(Parent))
+            Rest *= Ref.GetRefBonePose()[Parent];
+        RestHeight[Side] = Rest.GetTranslation().Z;
+        for (int32 F = 0; F < A.NumSamples; ++F)
+            From[Side].Add(TransitionAssets::ComponentPose(A, Ref, Bone, F).GetTranslation());
+        for (int32 F = 0; F < B.NumSamples; ++F)
+        {
+            const FVector Pos = TransitionAssets::ComponentPose(B, Ref, Bone, F).GetTranslation();
+            To[Side].Add(Pos);
+            if (F > 0 && F <= 4)
+                Stationary &= Pos.Z <= RestHeight[Side] + 3 && FVector::Dist(Pos, To[Side][F-1]) < 0.5;
+        }
+    }
+    struct FPair { FIntPoint Anchor; double Score; };
+    TArray<FPair> Pairs;
+    const int32 LastEntry = Stationary ? 0 : B.NumSamples - 5;
+    for (int32 Exit = 9; Exit < SourceCount; ++Exit)
+        for (int32 Entry = 0; Entry <= LastEntry; ++Entry)
+        {
+            double Score = 0;
+            for (int32 Side = 0; Side < 2; ++Side)
+            {
+                const FVector Start = From[Side][Exit], End = To[Side][Entry];
+                const FVector Leaving = (Start - From[Side][Exit-3]) / 3;
+                const FVector Arriving = (To[Side][Entry+3] - End) / 3;
+                const FVector Average = (End - Start) / (Frames + 1);
+                // Integrated squared acceleration of a cubic matching both endpoint velocities,
+                // up to a constant common to all pairs of this duration.
+                Score += 12 * (Average - (Leaving + Arriving) * 0.5).SizeSquared() + (Leaving - Arriving).SizeSquared();
+                if (Start.Z <= RestHeight[Side]+3 && End.Z <= RestHeight[Side]+3)
+                    Score += Average.SizeSquared2D();
+            }
+            Pairs.Add({FIntPoint(Exit, Entry), Score});
+        }
+    Pairs.StableSort([](const FPair& L, const FPair& R){ return L.Score < R.Score; });
+    TArray<FIntPoint> Selected;
+    for (int32 Spacing : {4, 1})
+        for (const FPair& Pair : Pairs)
+        {
+            if (Selected.ContainsByPredicate([&](FIntPoint P){ return FMath::Abs(P.X-Pair.Anchor.X) < Spacing && FMath::Abs(P.Y-Pair.Anchor.Y) < Spacing; })) continue;
+            Selected.Add(Pair.Anchor);
+            if (Selected.Num() == 3) return Selected;
+        }
+    return Selected;
+}
 UAnimSequence* PrepareTransitionMotion(UAnimSequence& Original, const FString& Folder, int32& Samples, FString& Error)
 {
     auto* Mesh = LoadObject<USkeletalMesh>(nullptr, OutputMannyMeshPath);
@@ -188,7 +322,7 @@ UAnimSequence* PrepareTransitionMotion(UAnimSequence& Original, const FString& F
 }
 bool BuildTransitionConnection(UAnimSequence& Source, UAnimSequence& Destination, UAnimSequence& Full,
     int32 Frames, const FString& Folder, FString& Playback, FString& Preview, FString& Error,
-    int32 ExitFrame, int32 EntryFrame, FTransitionCandidate* Metrics)
+    int32 ExitFrame, int32 EntryFrame, FTransitionCandidate* Metrics, int32 Timing)
 {
     auto* Mesh = LoadObject<USkeletalMesh>(nullptr, OutputMannyMeshPath);
     if (!Mesh || Frames < 5 || Frames > 60 || !Full.GetDataModel() || Full.GetDataModel()->GetNumberOfKeys() != Frames + 11
@@ -223,12 +357,33 @@ bool BuildTransitionConnection(UAnimSequence& Source, UAnimSequence& Destination
             TransitionAssets::Set(Track, F, P);
         }
         TransitionAssets::Set(Track, 0, TargetA); TransitionAssets::Set(Track, Bridge.NumSamples - 1, TargetB);
+        if (Timing != 0)
+        {
+            // Monotone phase warp. At 20 frames the middle of the step moves about 3 frames.
+            const auto Original = Track;
+            const int32 Last = Bridge.NumSamples - 1;
+            for (int32 F = 1; F < Last; ++F)
+            {
+                const double T = double(F) / Last;
+                const double Sample = F + Timing * 0.6 * Last * T * (1.0 - T);
+                const int32 Lower = FMath::FloorToInt(Sample);
+                FTransform P;
+                P.Blend(TransitionAssets::Pose(Original, Lower), TransitionAssets::Pose(Original, Lower + 1), Sample - Lower);
+                TransitionAssets::Set(Track, F, P);
+            }
+        }
     }
     auto* Clip = CreateAndSaveAnimation(*Mesh, Bridge, Error, Folder / TEXT("AN_Transition"));
     if (!Clip) return false;
     Playback = Clip->GetPathName();
     TransitionAssets::Append(A, Bridge); TransitionAssets::Append(A, B);
-    if (Metrics) TransitionAssets::MeasureCandidate(A, Ref, Frames + 10, *Metrics);
+    if (Metrics)
+    {
+        TransitionAssets::MeasureCandidate(A, Ref, Frames + 10, *Metrics);
+        if (!FMath::IsFinite(Metrics->VelocityMismatch) || !FMath::IsFinite(Metrics->KneeChange) ||
+            !FMath::IsFinite(Metrics->ContactTravel) || !FMath::IsFinite(Metrics->FootChange) || !FMath::IsFinite(Metrics->PelvisChange))
+        { Error = TEXT("전환 후보의 발 디딤을 평가할 수 없습니다."); return false; }
+    }
     auto* Combined = CreateAndSaveAnimation(*Mesh, A, Error, Folder / TEXT("AN_Preview"));
     if (!Combined) return false;
     Preview = Combined->GetPathName(); return true;

@@ -14,7 +14,7 @@ public:
     void Construct(const FArguments&);
     void SetBlueprint(UAnimBlueprint* BP);
     void SetClip(UAnimSequence* Clip);
-    bool PlayFullTransition(UAnimSequence* From, UAnimSequence* Bridge, UAnimSequence* To, int32 Exit, int32 Entry);
+    bool PlayFullTransition(UAnimSequence* From, UAnimSequence* Bridge, UAnimSequence* To, int32 Exit, int32 Entry, bool bWithoutTransition = false);
     void Clear();
     void Request(FName Name);
     FString Status() const;

@@ -153,7 +153,7 @@ private:
         List->AddSlot().AutoHeight().Padding(3)[Button(TEXT("JSON 파일에서 열기…"),[this]{FSlateApplication::Get().DismissAllMenus();OpenSet();})];
         return SNew(SBox).WidthOverride(400).MaxDesiredHeight(380)[SNew(SScrollBox)+SScrollBox::Slot()[List]];
     }
-    void PlayFull(const FString& Key, int32 Index = INDEX_NONE)
+    void PlayFull(const FString& Key, int32 Index = INDEX_NONE, bool bWithoutTransition = false)
     {
         auto* Edge = Model->Connection(Key);
         if (!Edge || (Index != INDEX_NONE && !Edge->Candidates.IsValidIndex(Index))) return;
@@ -162,10 +162,10 @@ private:
         const auto* To = Model->Motion(Edge->To);
         if (!From || !To) return;
         const FString& Bridge = Candidate ? Candidate->Playback : Edge->Playback;
-        if (Bridge.IsEmpty() || !Viewport->PlayFullTransition(
-            LoadObject<UAnimSequence>(nullptr, *From->Prepared), LoadObject<UAnimSequence>(nullptr, *Bridge),
+        if ((!bWithoutTransition && Bridge.IsEmpty()) || !Viewport->PlayFullTransition(
+            LoadObject<UAnimSequence>(nullptr, *From->Prepared), bWithoutTransition ? nullptr : LoadObject<UAnimSequence>(nullptr, *Bridge),
             LoadObject<UAnimSequence>(nullptr, *To->Prepared), Candidate ? Candidate->ExitFrame : Edge->ExitFrame,
-            Candidate ? Candidate->EntryFrame : Edge->EntryFrame))
+            Candidate ? Candidate->EntryFrame : Edge->EntryFrame, bWithoutTransition))
             Model->Message = TEXT("전체 재생에 필요한 동작 또는 전환 에셋을 확인하세요.");
     }
     void ShowBlueprint()
@@ -196,6 +196,7 @@ private:
             Inspector->AddSlot().AutoHeight().Padding(0,4)[Button(TEXT("이 연결 재생"),[this,Key]{if(auto* C=Model->Connection(Key))if(auto* Clip=LoadObject<UAnimSequence>(nullptr,*C->Preview))Viewport->SetClip(Clip);})];
             if (!E->Playback.IsEmpty())
                 Inspector->AddSlot().AutoHeight()[Button(TEXT("적용된 연결 전체 재생"), [this,Key]{PlayFull(Key);})];
+            Inspector->AddSlot().AutoHeight()[Button(TEXT("전환 없이 재생"),[this,Key]{PlayFull(Key,INDEX_NONE,true);})];
             Inspector->AddSlot().AutoHeight().Padding(0,6)[Button(TEXT("전환 후보 추천"),[this,Key]{Model->Recommend(Key);})];
             if (E->ExitFrame != INDEX_NONE)
                 Inspector->AddSlot().AutoHeight()[SNew(STextBlock).Text(FText::FromString(FString::Printf(
@@ -204,9 +205,12 @@ private:
             {
                 const auto& Candidate = E->Candidates[Index];
                 const FString Preview = Candidate.Preview;
-                FString Summary = FString::Printf(TEXT("%d위 · 출발 %d → 도착 %d\n경계 속도 변화 · 발 %.2f cm/프레임 · 골반 %.2f°/프레임"),
-                    Index + 1, Candidate.ExitFrame, Candidate.EntryFrame, Candidate.FootChange, Candidate.PelvisChange);
-                Summary += FString::Printf(TEXT("\n상대 점수 %.1f/100 · 무릎 최대 변화 %.2f°/프레임² (미리보기 %d프레임)"),
+                const TCHAR* Timing = Candidate.Timing > 0 ? TEXT("디딤 앞당김") : Candidate.Timing < 0 ? TEXT("디딤 늦춤") : TEXT("기본 타이밍");
+                FString Summary = FString::Printf(TEXT("%d위 · %s · 출발 %d → 도착 %d\n%s · 디딤 오류 %d회 · 경계 발끝 속도 차이 %.1f cm/프레임"),
+                    Index + 1, Timing, Candidate.ExitFrame, Candidate.EntryFrame,
+                    Candidate.bStopping ? TEXT("정지 착지") : TEXT("디딤 교대"), Candidate.StepErrors, Candidate.VelocityMismatch);
+                Summary += FString::Printf(TEXT("\n경계 속도 변화 · 발 %.2f cm/프레임 · 골반 %.2f°/프레임"), Candidate.FootChange, Candidate.PelvisChange);
+                Summary += FString::Printf(TEXT("\n보조 점수 %.1f/100 · 무릎 최대 변화 %.2f°/프레임² (미리보기 %d프레임)"),
                     100.0 - Candidate.Cost(), Candidate.KneeChange, Candidate.KneeFrame);
                 const bool BestFeet = !E->Candidates.ContainsByPredicate([&](const auto& C){ return C.FootChange < Candidate.FootChange; });
                 const bool BestPelvis = !E->Candidates.ContainsByPredicate([&](const auto& C){ return C.PelvisChange < Candidate.PelvisChange; });
@@ -217,6 +221,7 @@ private:
                     : TEXT("\n접지 추정 구간 없음");
                 Inspector->AddSlot().AutoHeight().Padding(0,5)[SNew(STextBlock).Text(FText::FromString(Summary)).AutoWrapText(true)];
                 Inspector->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+                    +SHorizontalBox::Slot().AutoWidth()[Button(TEXT("전환 없이 재생"), [this,Key,Index]{PlayFull(Key,Index,true);})]
                     +SHorizontalBox::Slot().AutoWidth()[Button(TEXT("전체 재생"), [this,Key,Index]{PlayFull(Key,Index);})]
                     +SHorizontalBox::Slot().AutoWidth()[Button(TEXT("비교 재생"), [this,Preview]{
                         if (auto* Clip = LoadObject<UAnimSequence>(nullptr, *Preview)) Viewport->SetClip(Clip);

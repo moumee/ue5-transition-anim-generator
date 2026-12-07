@@ -74,6 +74,10 @@ bool FTransitionEditorModel::Save()
             auto Item = MakeShared<FJsonObject>();
             Item->SetNumberField(TEXT("exit"), C.ExitFrame);
             Item->SetNumberField(TEXT("entry"), C.EntryFrame);
+            Item->SetNumberField(TEXT("timing"), C.Timing);
+            Item->SetNumberField(TEXT("step_errors"), C.StepErrors);
+            Item->SetNumberField(TEXT("velocity_mismatch"), C.VelocityMismatch);
+            Item->SetBoolField(TEXT("stopping"), C.bStopping);
             Item->SetNumberField(TEXT("foot_change"), C.FootChange);
             Item->SetNumberField(TEXT("pelvis_change"), C.PelvisChange);
             Item->SetNumberField(TEXT("rank_cost_v2"), C.RankCost);
@@ -90,6 +94,7 @@ bool FTransitionEditorModel::Save()
         O->SetArrayField(TEXT("candidates"), Candidates);
         O->SetNumberField(TEXT("exit_frame"), E.ExitFrame);
         O->SetNumberField(TEXT("entry_frame"), E.EntryFrame);
+        O->SetNumberField(TEXT("timing"), E.Timing);
         O->SetNumberField(TEXT("frames"),E.Frames); Edges.Add(MakeShared<FJsonValueObject>(O));
     }
 #undef FIELD
@@ -136,6 +141,7 @@ bool FTransitionEditorModel::Load(const FString& Path)
         READ("preview",E.Preview); READ("generation_key",E.GenerationKey); READ("status",E.Status); READ("error",E.Error); READ("job",E.Job);
         if (O->HasField(TEXT("exit_frame")) && !O->TryGetNumberField(TEXT("exit_frame"), E.ExitFrame)) return false;
         if (O->HasField(TEXT("entry_frame")) && !O->TryGetNumberField(TEXT("entry_frame"), E.EntryFrame)) return false;
+        if (O->HasField(TEXT("timing")) && (!O->TryGetNumberField(TEXT("timing"), E.Timing) || FMath::Abs(E.Timing) > 1)) return false;
         if ((E.ExitFrame != INDEX_NONE && (E.ExitFrame < 9 || E.ExitFrame >= 300)) || E.EntryFrame < 0 || E.EntryFrame >= 299)
         { Message = TEXT("Invalid transition anchor in set."); return false; }
         READ("candidates_key", E.CandidatesKey);
@@ -148,6 +154,11 @@ bool FTransitionEditorModel::Load(const FString& Path)
                 FTransitionCandidate C;
                 if (!ValueItem->TryGetObject(Item) || !(*Item)->TryGetNumberField(TEXT("exit"), C.ExitFrame)
                     || !(*Item)->TryGetNumberField(TEXT("entry"), C.EntryFrame)
+                    || !(*Item)->TryGetNumberField(TEXT("timing"), C.Timing) || FMath::Abs(C.Timing) > 1
+                    || !(*Item)->TryGetNumberField(TEXT("step_errors"), C.StepErrors) || C.StepErrors < 0
+                    || !(*Item)->TryGetNumberField(TEXT("velocity_mismatch"), C.VelocityMismatch)
+                    || !FMath::IsFinite(C.VelocityMismatch) || C.VelocityMismatch < 0
+                    || !(*Item)->TryGetBoolField(TEXT("stopping"), C.bStopping)
                     || !(*Item)->TryGetNumberField(TEXT("foot_change"), C.FootChange)
                     || !(*Item)->TryGetNumberField(TEXT("pelvis_change"), C.PelvisChange)
                     || C.ExitFrame < 9 || C.ExitFrame >= 300 || C.EntryFrame < 0 || C.EntryFrame >= 299
@@ -262,14 +273,19 @@ FString FTransitionEditorModel::SettingsKey() const
     for (const TCHAR* F:{TEXT("run_manny_inference.py"),TEXT("prepare_manny_output.py")}) Key+=TransitionFileHash(Plugin->GetBaseDir()/TEXT("Scripts")/F);
     return TransitionModel::Digest(Key);
 }
-FString FTransitionEditorModel::CandidateKey(const FTransitionConnection& E) const
+FString FTransitionEditorModel::ConnectionInputKey(const FTransitionConnection& E) const
 {
     const auto* A=Motion(E.From); const auto* B=Motion(E.To); if (!A||!B) return FString();
     return TransitionModel::Digest(A->PreparationKey+A->InputHash+B->PreparationKey+B->InputHash+FString::FromInt(E.Frames)+SettingsKey());
 }
+FString FTransitionEditorModel::CandidateKey(const FTransitionConnection& E) const
+{
+    return TransitionModel::Digest(TEXT("foot-anchor-pairs-v1|") + ConnectionInputKey(E));
+}
 FString FTransitionEditorModel::EdgeKey(const FTransitionConnection& E) const
 {
-    const FString Base = CandidateKey(E);
+    FString Base = ConnectionInputKey(E);
+    if (E.Timing != 0) Base += FString::Printf(TEXT("|step-timing-v1|%d"), E.Timing);
     if (E.ExitFrame == INDEX_NONE && E.EntryFrame == 0) return Base;
     return TransitionModel::Digest(Base + FString::Printf(TEXT("|%d|%d"), E.ExitFrame, E.EntryFrame));
 }
@@ -366,7 +382,7 @@ bool FTransitionEditorModel::Tick(float)
             auto* Destination=B?LoadObject<UAnimSequence>(nullptr,*B->Prepared):nullptr;
             FString Playback,Preview;
             if (Full&&Source&&Destination&&R.OutputDirectory==ActiveDirectory&&ActiveKey==EdgeKey(*E)&&IsPrepared(*A)&&IsPrepared(*B)
-                &&BuildTransitionConnection(*Source,*Destination,*Full,E->Frames,OutputFolder()/(TEXT("Edge_")+E->Id),Playback,Preview,Error,E->ExitFrame,E->EntryFrame))
+                &&BuildTransitionConnection(*Source,*Destination,*Full,E->Frames,OutputFolder()/(TEXT("Edge_")+E->Id),Playback,Preview,Error,E->ExitFrame,E->EntryFrame,nullptr,E->Timing))
             {E->FullResult=R.AssetPath; E->Playback=Playback; E->Preview=Preview; E->GenerationKey=ActiveKey; E->Status=TEXT("Ready"); E->Error.Reset();}
             else {E->Status=TEXT("Failed"); E->Error=!R.Error.IsEmpty()?R.Error:(!Error.IsEmpty()?Error:TEXT("Input changed or result did not match this connection."));}
         }
@@ -389,7 +405,7 @@ bool FTransitionEditorModel::Tick(float)
         ActiveId=PendingEdges[0]; PendingEdges.RemoveAt(0); auto* E=Connection(ActiveId); if(!E)continue;
         auto* A=Motion(E->From); auto* B=Motion(E->To);
         if (!A||!B||A->Status!=TEXT("Ready")||B->Status!=TEXT("Ready")) {E->Status=TEXT("Failed"); E->Error=TEXT("Prepare both endpoint motions first."); Touch(); continue;}
-        InferenceOptions.ExitFrame=E->ExitFrame; InferenceOptions.EntryFrame=E->EntryFrame;
+        InferenceOptions.ExitFrame=E->ExitFrame == A->Samples-1 ? INDEX_NONE : E->ExitFrame; InferenceOptions.EntryFrame=E->EntryFrame;
         InferenceOptions.TransitionFrames=E->Frames; ActiveKey=EdgeKey(*E);
         if (!StartMannyInference(A->Input,B->Input,InferenceOptions,ActiveDirectory,E->Error)) {E->Status=TEXT("Failed"); Touch(); continue;}
         E->Status=TEXT("Generating"); E->Job=ActiveDirectory; Work=EWork::Inference;
@@ -415,7 +431,7 @@ void FTransitionEditorModel::Cancel()
     if(!bBusy)return;
     if(Work==EWork::Mapping&&GetLastMappingResult().OutputDirectory==ActiveDirectory)CancelMannyInputMapping();
     if(Work==EWork::Inference&&GetLastInferenceResult().OutputDirectory==ActiveDirectory)CancelMannyInference();
-    RecommendationEdge.Reset(); Trials.Reset(); CompletedTrials.Reset();
+    RecommendationEdge.Reset();
     if(Ticker.IsValid())FTSTicker::GetCoreTicker().RemoveTicker(Ticker); Ticker.Reset();
     for(auto& M:Motions)if(M.Status==TEXT("Queued")||M.Status==TEXT("Converting"))M.Status=TEXT("Cancelled");
     for(auto& E:Connections)if(E.Status==TEXT("Generating"))E.Status=TEXT("Cancelled");
